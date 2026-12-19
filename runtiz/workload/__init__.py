@@ -1,5 +1,12 @@
 from runtiz.workload.queue import RequestQueue
 from runtiz.workload.request import InferenceRequest, RequestStatus
 from runtiz.workload.worker import Worker
+from runtiz.workload.worker_pool import WorkerPool
 
-__all__ = ["InferenceRequest", "RequestQueue", "RequestStatus", "Worker"]
+__all__ = [
+    "InferenceRequest",
+    "RequestQueue",
+    "RequestStatus",
+    "Worker",
+    "WorkerPool",
+]
