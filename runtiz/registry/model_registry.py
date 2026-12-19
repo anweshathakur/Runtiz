@@ -5,9 +5,16 @@ from runtiz.core.exceptions import (
     ModelLoadError,
     ModelNotFoundError,
     ModelUnloadError,
+    RuntizError,
 )
 from runtiz.registry.adapters import BaseModelAdapter, PyTorchAdapter, SklearnAdapter
-from runtiz.registry.model_entry import Framework, ModelConfig, ModelEntry, ModelStatus
+from runtiz.registry.model_entry import (
+    Framework,
+    ModelConfig,
+    ModelEntry,
+    ModelRuntimeState,
+    ModelStatus,
+)
 
 
 class ModelRegistry:
@@ -36,6 +43,7 @@ class ModelRegistry:
         """Register a new model without loading it into memory."""
         if not model_id or not model_id.strip():
             raise ValueError("model_id must be a non-empty string.")
+        model_id = model_id.strip()
         if model_id in self._entries:
             raise ModelAlreadyRegisteredError(
                 f"Model '{model_id}' is already registered."
@@ -58,7 +66,7 @@ class ModelRegistry:
             path=Path(path),
             framework=framework_enum,
         )
-        entry = ModelEntry(config=config)
+        entry = ModelEntry(config=config, runtime=ModelRuntimeState())
         self._entries[model_id] = entry
         return entry
 
@@ -75,12 +83,16 @@ class ModelRegistry:
         """Return all registered model entries."""
         return list(self._entries.values())
 
-    def _get_adapter(self, framework: Framework) -> BaseModelAdapter:
+    def _get_adapter(
+        self,
+        framework: Framework,
+        error_cls: type[RuntizError] = RuntizError,
+    ) -> BaseModelAdapter:
         """Select the adapter corresponding to the given framework."""
         try:
             return self._adapters[framework]
         except KeyError as exc:
-            raise ModelUnloadError(
+            raise error_cls(
                 f"No adapter configured for framework '{framework.value}'."
             ) from exc
 
@@ -94,13 +106,12 @@ class ModelRegistry:
             raise ModelLoadError(
                 f"Cannot load model '{model_id}' while in state '{entry.status.value}'."
             )
-
-        try:
-            adapter = self._adapters[entry.config.framework]
-        except KeyError as exc:
+        if entry.status is ModelStatus.FAILED and entry.runtime.model is not None:
             raise ModelLoadError(
-                f"No adapter configured for framework '{entry.config.framework.value}'."
-            ) from exc
+                f"Cannot reload model '{model_id}': previous unload failed and a model reference is still retained."
+            )
+
+        adapter = self._get_adapter(entry.config.framework, error_cls=ModelLoadError)
 
         entry.mark_loading()
         try:
@@ -123,16 +134,16 @@ class ModelRegistry:
 
         if entry.status is ModelStatus.REGISTERED:
             return entry
-        if entry.status is ModelStatus.FAILED:
+        if entry.status is ModelStatus.FAILED and entry.runtime.model is None:
             raise ModelUnloadError(
-                f"Cannot unload model '{model_id}': model is in FAILED state."
+                f"Cannot unload model '{model_id}': model is in FAILED state with no loaded instance."
             )
         if entry.status in (ModelStatus.LOADING, ModelStatus.UNLOADING):
             raise ModelUnloadError(
                 f"Cannot unload model '{model_id}' while in state '{entry.status.value}'."
             )
 
-        adapter = self._get_adapter(entry.config.framework)
+        adapter = self._get_adapter(entry.config.framework, error_cls=ModelUnloadError)
         entry.mark_unloading()
 
         try:

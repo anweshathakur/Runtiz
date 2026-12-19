@@ -1,427 +1,280 @@
-Let's build Stage 2 properly. This is where Runtiz starts getting its first real functionality.
+# Stage 2 — Model Registry and Lifecycle (Detailed Walkthrough)
 
-We'll do it incrementally. I don't want to dump an entire implementation on you; I'll explain the design, let you implement each piece, and help debug it.
+This document explains everything completed during **Stage 2** of **Runtiz**: every file created or modified, how model registration, loading, unloading, and error recovery work, and **why** each architectural decision was made.
 
-# **Stage 2 — Model Registry and Lifecycle**
+---
 
+## 1. Objective of Stage 2
 
+Stage 2 gives Runtiz its first real runtime functionality: managing ML models across their full in-memory lifecycle without coupling the runtime to any single ML framework.
 
-Stage 1 completed
+By the end of Stage 2, Runtiz can:
 
-Now working on Stage 2
+1. Register models with immutable identity and configuration (`model_id`, `path`, `framework`).
+2. Load models lazily into memory through pluggable framework adapters (PyTorch TorchScript and scikit-learn `joblib`).
+3. Track explicit lifecycle states (`REGISTERED`, `LOADING`, `LOADED`, `UNLOADING`, `FAILED`).
+4. Unload models cleanly, releasing in-memory references while handling cleanup failures conservatively.
+5. Guard against duplicate IDs, unknown models, invalid state transitions, and accidental memory leaks on failed unloads.
 
+---
 
+## 2. Architecture & Directory Structure
 
-## **1. What are we building?**
-
-Imagine a developer wants to use three ML models in Runtiz:
-
-- `sentiment-model` — a text classification model.
-- `embedding-model` — a sentence embedding model.
-- `image-model` — an image classification model.
-
-Currently, Runtiz has no way to keep track of these models.
-
-We need a component that can:
-
-1. Register models.
-2. Keep track of their configurations and metadata.
-3. Load models into memory when required.
-4. Track whether a model is loaded or unloaded.
-5. Unload models and release their resources.
-6. Retrieve information about registered models.
-
-This component is called the **Model Registry**.
-
-## **2. Understand the architecture first**
-
-We'll separate Stage 2 into three responsibilities.
-
-**Model Registry**
-
-Central manager of registered models
-
-**Model Entry**
-
-ID, path, framework, status, instance
-
-**Model Adapter**
-
-Framework-specific loading and unloading
-
-**Actual ML Models**
-
-PyTorch · scikit-learn
-
-Why separate these?
-
-Because Runtiz shouldn't need to know the internal loading mechanism of every ML framework.
-
-The registry manages models. The adapters know how to interact with specific frameworks.
-
-For example, loading a PyTorch model and loading a scikit-learn model are different operations. We want to hide those differences behind a common interface.
-
-## **3. Files we'll create**
-
-Inside your existing `runtiz/registry/` directory:
-
-```
-registry/
-├── __init__.py
-├── model_entry.py
-├── model_registry.py
-└── adapters/
-    ├── __init__.py
-    ├── base.py
-    ├── pytorch.py
-    └── sklearn.py
+```text
+Runtiz/
+├── runtiz/
+│   ├── core/
+│   │   └── exceptions.py             # RuntizError hierarchy (load/unload/registry errors)
+│   └── registry/
+│       ├── __init__.py               # Public registry exports
+│       ├── model_entry.py            # ModelStatus, Framework, ModelConfig, ModelRuntimeState, ModelEntry
+│       ├── model_registry.py         # ModelRegistry: register, get, list, load, unload
+│       └── adapters/
+│           ├── __init__.py           # Adapter exports
+│           ├── base.py               # BaseModelAdapter (ABC contract)
+│           ├── pytorch.py            # PyTorchAdapter (TorchScript CPU loader)
+│           └── sklearn.py            # SklearnAdapter (joblib loader)
+└── tests/
+    └── test_registry.py              # 15 unit tests covering full lifecycle & edge cases
 ```
 
-Their responsibilities:
-
-| File                  | Responsibility                                 |
-| --------------------- | ---------------------------------------------- |
-| `model_entry.py`      | Represents an individual registered model      |
-| `model_registry.py`   | Registers, retrieves, loads and unloads models |
-| `adapters/base.py`    | Defines the common adapter interface           |
-| `adapters/pytorch.py` | PyTorch-specific model loading                 |
-| `adapters/sklearn.py` | scikit-learn-specific model loading            |
-
-## **4. Break Stage 2 into implementation steps**
-
-**Step 2.1 — Model representation**
-
-Start here
-
-Define what information Runtiz needs to store about a model.
-
-- Model ID
-- Model path
-- Framework
-- Model status
-- Loaded model instance
-- Adapter reference
-
-**Output:** `ModelEntry`
-
-**Step 2.2 — Model adapter interface**
-
-Define a common contract for framework-specific adapters.
-
-- Load a model.
-- Unload a model.
-- Report loading failures consistently.
-
-**Output:** Base adapter interface.
-
-**Step 2.3 — Framework adapters**
-
-Implement the actual loading mechanisms.
-
-- PyTorch adapter.
-- scikit-learn adapter.
-
-**Output:** Two working framework adapters.
-
-**Step 2.4 — Model registry**
-
-Implement the central manager.
-
-- Register a model.
-- Retrieve a model.
-- List models.
-- Load a model.
-- Unload a model.
-- Prevent duplicate IDs.
-
-**Output:** Functional model registry.
-
-**Step 2.5 — Lifecycle and error handling**
-
-Handle edge cases.
-
-- Loading an already loaded model.
-- Unloading an unloaded model.
-- Registering duplicate models.
-- Loading nonexistent model files.
-- Handling corrupted or incompatible models.
-
-**Output:** Reliable model lifecycle management.
-
-**Step 2.6 — Testing**
-
-Write tests for the complete registry and adapters.
-
-**Output:** Verified Stage 2 implementation.
-
-## **5. One important decision about model loading**
-
-We need to be careful about what model formats we support.
-
-A PyTorch `.pth` file isn't necessarily a complete model. It may only contain a `state_dict` (model weights). Loading those weights requires knowing the architecture.
-
-So for the initial version:
-
-- PyTorch: support TorchScript models, which can be loaded without separately reconstructing their architecture.
-- scikit-learn: support serialized models using `joblib`.
-- Later: support custom model-loading functions for models that require architecture-specific initialization.
-
-This gives us a realistic, testable starting point without pretending every model file is interchangeable.
-
-# **Let's start with Step 2.1**
-
-The first thing I want you to understand is `ModelEntry`.
-
-Suppose someone registers a model:
-
-```
-registry.register(    model_id="sentiment-model",    path="./models/sentiment.pt",    framework="pytorch")
+```mermaid
+flowchart LR
+    Caller["Caller / Runtime"] --> Registry["ModelRegistry"]
+    Registry --> Entry["ModelEntry"]
+    Entry --> Config["ModelConfig (immutable)"]
+    Entry --> State["ModelRuntimeState (mutable)"]
+    Registry --> AdapterMap["Framework -> Adapter Map"]
+    AdapterMap --> Base["BaseModelAdapter (ABC)"]
+    Base --> PyTorch["PyTorchAdapter (torch.jit.load)"]
+    Base --> Sklearn["SklearnAdapter (joblib.load)"]
 ```
 
-Runtiz needs to maintain an internal representation of this model.
+### Why separate Registry, Entry, and Adapters?
+- **ModelRegistry** owns *collection management and lifecycle rules* (unique IDs, state transitions, retry rules).
+- **ModelEntry** owns *per-model data* (separating immutable identity from mutable runtime state).
+- **Model Adapters** own *framework-specific I/O* (`torch.jit.load` vs `joblib.load`). Adding ONNX or HuggingFace later only requires adding a new adapter class and registering it in the adapter map—no changes to registry lifecycle logic.
 
-Conceptually:
+---
 
-```
-ModelEntry(    model_id="sentiment-model",    path="./models/sentiment.pt",    framework="pytorch",    status="registered",    model=None)
-```
+## 3. Model Lifecycle State Machine
 
-Notice something important:
+```mermaid
+stateDiagram-v2
+    [*] --> REGISTERED: register()
+    REGISTERED --> LOADING: load()
+    LOADING --> LOADED: adapter.load() succeeds
+    LOADING --> FAILED: adapter.load() fails (model = None)
+    FAILED --> LOADING: load() retry (only if model is None)
 
-- `path` tells us where the model file is.
-- `model` holds the actual loaded model object.
-- `status` tells us whether it is registered, loaded, or in another lifecycle state.
-
-The distinction between the file and the loaded object is fundamental. The model file lives on disk; the loaded object occupies memory.
-
-**Your first task:** Design `ModelEntry` in `model_entry.py`.
-
-I'd like you to decide:
-
-1. Which fields should it contain?
-2. Should `status` be a regular string or an Enum?
-3. Should the model entry be mutable or immutable?
-
-Don't worry about writing the whole registry yet. Send me your proposed `ModelEntry` implementation, and we'll review the design before moving to adapters.
-
-We'll build this one component at a time.&#x20;
-YES, your reasoning makes sense. In fact, you've identified an important distinction: **a model's identity/configuration and its runtime state are two different things.**
-
-I'd make a small adjustment to your design rather than making the entire `ModelEntry` immutable or mutable.
-
-## **1. First, let's settle the fields**
-
-I'd suggest:
-
-| Field       | Type           | Mutable?       | Purpose                 |
-| ----------- | -------------- | -------------- | ----------------------- |
-| `model_id`  | `str`          | No             | Unique identifier       |
-| `path`      | `Path`         | No (initially) | Model file location     |
-| `framework` | `Framework`    | No             | PyTorch / scikit-learn  |
-| `status`    | `ModelStatus`  | Yes            | Current lifecycle state |
-| `model`     | `Any \\| None` | Yes            | Loaded model object     |
-
-One additional field we can consider later is `metadata`, for things like model version, description, and configuration.
-
-### **Why keep&#x20;**`path`**&#x20;immutable?**
-
-You're right that model specifications generally shouldn't change unexpectedly.
-
-If someone wants to register a model at a different path, I'd prefer them to unregister the old entry and register a new one.
-
-That makes model identity predictable.
-
-## **2. Enum: strings or 1, 0, -1?**
-
-I'd strongly recommend using a Python `Enum` with descriptive string values.
-
-For example:
-
-```
-from enum import Enumclass ModelStatus(Enum):    REGISTERED = "registered"    LOADING = "loading"    LOADED = "loaded"    UNLOADING = "unloading"    FAILED = "failed"
+    LOADED --> UNLOADING: unload()
+    UNLOADING --> REGISTERED: adapter.unload() succeeds (model = None)
+    UNLOADING --> FAILED: adapter.unload() fails (model retained)
+    FAILED --> UNLOADING: unload() retry (only if model is not None)
 ```
 
-Why not `1`, `0`, `-1`?
+### Disambiguating `FAILED` without adding extra status enums
+A model can enter `FAILED` in two very different ways:
 
-Because imagine debugging this:
+| Failure scenario | `runtime.model` | `load()` retry | `unload()` retry | Why |
+| --- | --- | --- | --- | --- |
+| **Load failed** (`LOADING → FAILED`) | `None` | **Allowed** | **Rejected** (`ModelUnloadError`) | Nothing is loaded in memory; retrying `load()` is safe. |
+| **Unload failed** (`UNLOADING → FAILED`) | Retained instance | **Rejected** (`ModelLoadError`) | **Allowed** | Reloading would overwrite the retained reference and risk a memory leak; retrying `unload()` gives a safe recovery path back to `REGISTERED`. |
 
-```
-if model.status == -1:
-```
+### Full Lifecycle Matrix
 
-What does `-1` mean? Failed? Unloaded? Unavailable?
+| Current `status` | `load()` behavior | `unload()` behavior |
+| --- | --- | --- |
+| `REGISTERED` | Load normally (`REGISTERED → LOADING → LOADED`) | No-op (returns entry unchanged) |
+| `LOADED` | No-op (returns entry unchanged) | Unload normally (`LOADED → UNLOADING → REGISTERED`) |
+| `LOADING` | Reject (`ModelLoadError`) | Reject (`ModelUnloadError`) |
+| `UNLOADING` | Reject (`ModelLoadError`) | Reject (`ModelUnloadError`) |
+| `FAILED` (`model is None`) | Retry load (`FAILED → LOADING → LOADED`) | Reject (`ModelUnloadError`) |
+| `FAILED` (`model is not None`) | Reject (`ModelLoadError`) | Retry unload (`FAILED → UNLOADING → REGISTERED`) |
 
-Compare:
+---
 
-```
-if model.status == ModelStatus.FAILED:
-```
+## 4. File-by-File Breakdown
 
-Much easier to understand.
+### 4.1 `runtiz/core/exceptions.py`
 
-Also, notice that I've added `LOADING` and `UNLOADING`.
-
-These intermediate states will become useful when we introduce concurrent execution and lifecycle management.
-
-## **3. Should ModelEntry be partially immutable?**
-
-Python's `dataclass` provides a neat way to make an entire object immutable using `frozen=True`.
-
-But it doesn't provide field-level immutability automatically.
-
-We could use a separate configuration object and runtime state object.
-
-I'd actually recommend this approach for Runtiz.
-
-**ModelEntry**
-
-**ModelConfig**
-
-Immutable
-
-- model_id
-- path
-- framework
-
-**ModelRuntimeState**
-
-Mutable
-
-- status
-- model (loaded instance)
-- error (if loading fails)
-
-This separation gives us two advantages:
-
-- Model configuration cannot accidentally change during execution.
-- Runtime state can change as the model is loaded, unloaded, or fails.
-
-It also makes future concurrency-related work easier to reason about.
-
-## **4. What the implementation could look like**
-
-For now, don't copy this blindly. Understand the structure:
-
-```
-from dataclasses import dataclassfrom enum import Enumfrom pathlib import Pathfrom typing import Anyclass ModelStatus(Enum):    REGISTERED = "registered"    LOADING = "loading"    LOADED = "loaded"    UNLOADING = "unloading"    FAILED = "failed"class Framework(Enum):    PYTORCH = "pytorch"    SKLEARN = "sklearn"@dataclass(frozen=True)class ModelConfig:    model_id: str    path: Path    framework: Framework@dataclassclass ModelRuntimeState:    status: ModelStatus = ModelStatus.REGISTERED    model: Any | None = None    error: str | None = None@dataclassclass ModelEntry:    config: ModelConfig    runtime: ModelRuntimeState
+```text
+RuntizError(Exception)
+├── ModelNotFoundError
+├── ModelAlreadyRegisteredError
+├── ModelLoadError
+├── ModelUnloadError
+└── InferenceError
 ```
 
-A small design detail: `frozen=True` prevents reassignment of the configuration fields, but it doesn't recursively freeze objects stored inside them. Here, using immutable values like strings, enums, and `Path` keeps things simple.
+**What changed and why:**
+- Added `ModelAlreadyRegisteredError` (duplicate model IDs in `register()`) and `ModelUnloadError` (invalid unload states or adapter cleanup failures) under the existing `RuntizError` base class.
+- Keeping all exceptions under `RuntizError` lets callers either handle specific failures (`except ModelNotFoundError`) or catch any Runtiz runtime error uniformly (`except RuntizError`).
+- Adapters and the registry chain underlying framework exceptions with `raise ModelLoadError(...) from exc` and `raise ModelUnloadError(...) from exc`, standardizing the public error contract while preserving the original stack trace in `__cause__` for debugging.
 
-## **5. One thing I want you to think about**
+---
 
-Suppose a model fails while loading.
+### 4.2 `runtiz/registry/model_entry.py`
 
-Should Runtiz:
+**Components implemented:**
+- **`ModelStatus(Enum)`**: Descriptive string values (`"registered"`, `"loading"`, `"loaded"`, `"unloading"`, `"failed"`). Readable enum members prevent cryptic magic numbers (`-1`, `0`, `1`) in logs and conditions, and intermediate states (`LOADING`, `UNLOADING`) prepare for concurrent lifecycle protection later.
+- **`Framework(Enum)`**: Supported adapter backends (`PYTORCH = "pytorch"`, `SKLEARN = "sklearn"`).
+- **`ModelConfig` (`@dataclass(frozen=True)`)**: Holds immutable identity (`model_id: str`, `path: Path`, `framework: Framework`). Using `frozen=True` guarantees a model's path or framework cannot mutate unexpectedly after registration.
+- **`ModelRuntimeState` (`@dataclass`)**: Holds mutable in-memory state (`status`, `model`, `error`).
+- **`ModelEntry` (`@dataclass`)**:
+  - Composes `config: ModelConfig` + `runtime: ModelRuntimeState`.
+  - Exposes `@property def status(self) -> ModelStatus` so callers can read `entry.status` cleanly without duplicating state (`entry.status` delegates directly to `entry.runtime.status`).
+  - Encapsulates state transitions in explicit methods:
+    - `mark_loading()` — sets `LOADING` and clears any previous `error`.
+    - `mark_loaded(model)` — attaches `model`, sets `LOADED`, clears `error`.
+    - `mark_unloading()` — sets `UNLOADING`.
+    - `mark_unloaded()` — sets `model = None`, `error = None`, and returns status to `REGISTERED`.
+    - `mark_failed(error, clear_model=True)` — sets `FAILED` and records `error`; clears `model` when `clear_model=True` (load failure) and **preserves** `model` when `clear_model=False` (unload failure).
 
-A. Keep the entry registered with `status = FAILED`, allowing the developer to inspect the error and retry loading?
+**Why split `ModelConfig` and `ModelRuntimeState`?**  
+Python dataclasses support whole-object immutability (`frozen=True`) rather than per-field immutability. Splitting static configuration from mutable runtime state gives strong immutability guarantees on model identity while still allowing clean lifecycle transitions.
 
-B. Automatically remove the model from the registry?
+---
 
-I'd choose A. A failed model is still a registered model, and retaining its error information makes debugging much easier.
+### 4.3 `runtiz/registry/adapters/base.py`
 
-**Your next step:** Implement these three classes in `model_entry.py` yourself. Don't worry about the registry or adapters yet.
+```python
+class BaseModelAdapter(ABC):
+    @abstractmethod
+    def load(self, path: Path) -> Any:
+        pass
 
-Send me your implementation, and we'll review it like an actual code review.a
-
-
-2.2 Model Adapter Interface
-This is good. I'd approve this as the initial implementation of `ModelEntry`. You've got the separation right: immutable model configuration, mutable runtime state, and a model entry that brings them together.
-
-A few code-review notes before we move on.
-
-## **Code review**
-
-Design approved
-
-| Component           | Review                                          |
-| ------------------- | ----------------------------------------------- |
-| `ModelStatus`       | Good. Covers the lifecycle states.              |
-| `Framework`         | Good. Explicit framework identifiers.           |
-| `ModelConfig`       | Good. `frozen=True` protects configuration.     |
-| `ModelRuntimeState` | Good. Holds mutable execution state and errors. |
-| `ModelEntry`        | Good. Combines configuration and runtime state. |
-
-### **Three small improvements**
-
-**1. Use&#x20;**`slots=True`**&#x20;(optional)**
-
-You can use:
-
-```
-@dataclass(frozen=True, slots=True)
+    @abstractmethod
+    def unload(self, model: Any) -> None:
+        pass
 ```
 
-This prevents arbitrary attributes from being added to instances and can reduce memory overhead. Not essential for now.
+**What it does and why:**
+- Defines the minimal abstract contract every framework adapter must satisfy (`ABC` + `@abstractmethod` + explicit type hints).
+- Prevents instantiating incomplete adapters at runtime (`TypeError` if a subclass omits `load` or `unload`).
+- Keeps the registry completely decoupled from framework internals.
 
-**2. Consider&#x20;**`Enum`**&#x20;vs&#x20;**`StrEnum`
+---
 
-Python's `StrEnum` makes enum members behave like strings:
+### 4.4 `runtiz/registry/adapters/pytorch.py`
 
+**What `PyTorchAdapter` does and why:**
+- **Lazy `import torch` inside `load()`**: Runtiz can still be imported and used with other frameworks even if PyTorch isn't installed; calling `load()` without `torch` raises a clear `ModelLoadError`.
+- **Path normalization & file check**: Wraps `Path(path)` and validates `model_path.is_file()` before invoking PyTorch, giving immediate, clear errors for missing files.
+- **TorchScript CPU loading + `.eval()`**:
+  - Calls `torch.jit.load(str(model_path), map_location="cpu")` so models saved on GPU still load cleanly in our CPU-first MVP.
+  - Uses TorchScript rather than raw `.pth` `state_dict` checkpoints because TorchScript bundles both architecture and weights into a self-contained artifact.
+  - Calls `model.eval()` to disable training-only layers (dropout, batch norm updates) for deterministic inference.
+- **Exception wrapping**: Catches `Exception` (never `BaseException`, so `KeyboardInterrupt`/`SystemExit` are never swallowed) and chains into `ModelLoadError(...) from exc`.
+- **`unload(model)`**: Intentional no-op (`pass`) for CPU models. In Python, `del model` inside `unload()` only deletes the local parameter name—the actual object is freed when `ModelRegistry` drops `entry.runtime.model = None`. No CUDA cache management is added in the CPU-first MVP.
+
+---
+
+### 4.5 `runtiz/registry/adapters/sklearn.py`
+
+**What `SklearnAdapter` does and why:**
+- **Lazy `import joblib` inside `load()`**: Raises a clear `ModelLoadError` if `joblib` / `scikit-learn` is not installed.
+- **Path validation + `joblib.load(model_path)`**: Validates file existence, deserializes the estimator, and returns it directly (scikit-learn estimators don't require an `.eval()` call).
+- **Security note**: Documented in the docstring that `joblib` uses pickle-based serialization—only trusted model artifacts should be loaded.
+- **Exception wrapping & no-op `unload()`**: Wraps failures into `ModelLoadError(...) from exc` and keeps `unload()` as a clean no-op (`pass`).
+
+---
+
+### 4.6 `runtiz/registry/model_registry.py` (and package `__init__.py` exports)
+
+**What `ModelRegistry` implements:**
+- **`__init__(adapters=None)`**: Defaults to `{Framework.PYTORCH: PyTorchAdapter(), Framework.SKLEARN: SklearnAdapter()}` and supports optional dependency injection of custom adapters (clean for extensibility and unit testing without monkeypatching internals).
+- **`register(model_id, path, framework)`**:
+  - Rejects empty/whitespace-only IDs (`ValueError`) and normalizes `model_id = model_id.strip()` so `"model1"` and `"  model1  "` cannot register as separate models.
+  - Rejects duplicate IDs with `ModelAlreadyRegisteredError`.
+  - Accepts `Framework` enum or string (e.g. `"pytorch"`), validates that a matching adapter exists, and stores a fresh `ModelEntry(config=config, runtime=ModelRuntimeState())` in `REGISTERED` state.
+- **`get(model_id)` & `list_models()`**: Retrieves an entry (raising `ModelNotFoundError` if unknown) or lists all registered entries.
+- **`_get_adapter(framework, error_cls=RuntizError)`**: Shared adapter lookup helper parameterized by `error_cls`, so `load()` raises `ModelLoadError` and `unload()` raises `ModelUnloadError` without duplicating lookup logic.
+- **`load(model_id)`**:
+  - No-op if already `LOADED`.
+  - Rejects `LOADING`, `UNLOADING`, and `FAILED` entries that still retain a `model` reference (`ModelLoadError`).
+  - Transitions `REGISTERED`/`FAILED (model=None)` → `LOADING` → `LOADED`, or transitions to `FAILED` (`clear_model=True`) and raises `ModelLoadError` on failure.
+- **`unload(model_id)`**:
+  - No-op if already `REGISTERED`.
+  - Rejects `LOADING`, `UNLOADING`, and `FAILED` entries with `model is None` (`ModelUnloadError`).
+  - For `LOADED` or `FAILED` (retained model): transitions to `UNLOADING`, invokes `adapter.unload(entry.runtime.model)`, and on success calls `entry.mark_unloaded()` (`model = None`, `error = None`, `status = REGISTERED`).
+  - On adapter cleanup failure: calls `entry.mark_failed(str(exc), clear_model=False)` (preserving `entry.runtime.model` and recording the error) and raises `ModelUnloadError(...) from exc`.
+
+**Public re-exports:**
+- `runtiz/registry/adapters/__init__.py` exports `BaseModelAdapter`, `PyTorchAdapter`, `SklearnAdapter`.
+- `runtiz/registry/__init__.py` exports `Framework`, `ModelConfig`, `ModelEntry`, `ModelRegistry`, `ModelRuntimeState`, `ModelStatus`.
+
+---
+
+### 4.7 `tests/test_registry.py`
+
+Implements **15 pytest tests** (using a real TorchScript `nn.Linear` model, a stubbed `joblib` module to exercise `SklearnAdapter`, and a configurable `SpyAdapter` to observe intermediate states and simulate failures):
+
+| Test | What it verifies |
+| --- | --- |
+| `test_unload_loaded_pytorch_model` | Real TorchScript model loads to `LOADED` and unloads cleanly to `REGISTERED` (`model=None`). |
+| `test_unload_loaded_sklearn_model` | `SklearnAdapter` loads via `joblib` and unloads cleanly through `ModelRegistry`. |
+| `test_unload_registered_model_is_noop` | Unloading a `REGISTERED` model returns without invoking `adapter.unload()`. |
+| `test_unload_unknown_model_raises_not_found` | Unloading an unknown ID raises `ModelNotFoundError`. |
+| `test_unload_failure_preserves_model_and_records_error` | Adapter unload error raises `ModelUnloadError` (chaining original `__cause__`), sets `FAILED`, stores `error`, and preserves `runtime.model`. |
+| `test_unload_transitions_through_unloading_state` | Confirms `entry.status` is `UNLOADING` while `adapter.unload()` executes before transitioning to `REGISTERED`. |
+| `test_unload_rejects_invalid_lifecycle_states` (3 cases) | Rejects unloading from `FAILED` (no model), `LOADING`, and `UNLOADING` without calling adapter. |
+| `test_register_duplicate_model_id_raises` | Prevents duplicate model IDs via `ModelAlreadyRegisteredError`. |
+| `test_register_normalizes_whitespace_model_id` | Strips whitespace on `register()` so `"  model1  "` and `"model1"` collide. |
+| `test_load_rejects_failed_entry_with_retained_model_and_unload_retry_recovers` | Rejects `load()` while a failed-unload model is retained, then verifies retrying `unload()` recovers cleanly to `REGISTERED`. |
+| `test_load_allows_retry_after_failed_load` | Verifies `load()` can be retried after a load failure (`FAILED` with `model=None`). |
+| `test_unknown_model_id_raises_not_found_on_get_and_load` | Confirms `get()` and `load()` raise `ModelNotFoundError` for missing IDs. |
+| `test_failed_pytorch_load_on_missing_file_sets_failed_status` | Missing TorchScript file raises `ModelLoadError` and records `FAILED` status + error message. |
+
+---
+
+## 5. Verification
+
+Ran the full test suite in `.venv`:
+
+```powershell
+.venv\Scripts\python.exe -m pytest -v
 ```
-from enum import StrEnumclass ModelStatus(StrEnum):    REGISTERED = "registered"
+
+Observed output:
+
+```text
+platform win32 -- Python 3.12.16, pytest-9.2.0
+collected 15 items
+
+tests/test_registry.py::test_unload_loaded_pytorch_model PASSED
+tests/test_registry.py::test_unload_loaded_sklearn_model PASSED
+tests/test_registry.py::test_unload_registered_model_is_noop PASSED
+tests/test_registry.py::test_unload_unknown_model_raises_not_found PASSED
+tests/test_registry.py::test_unload_failure_preserves_model_and_records_error PASSED
+tests/test_registry.py::test_unload_transitions_through_unloading_state PASSED
+tests/test_registry.py::test_unload_rejects_invalid_lifecycle_states[ModelStatus.FAILED] PASSED
+tests/test_registry.py::test_unload_rejects_invalid_lifecycle_states[ModelStatus.LOADING] PASSED
+tests/test_registry.py::test_unload_rejects_invalid_lifecycle_states[ModelStatus.UNLOADING] PASSED
+tests/test_registry.py::test_register_duplicate_model_id_raises PASSED
+tests/test_registry.py::test_register_normalizes_whitespace_model_id PASSED
+tests/test_registry.py::test_load_rejects_failed_entry_with_retained_model_and_unload_retry_recovers PASSED
+tests/test_registry.py::test_load_allows_retry_after_failed_load PASSED
+tests/test_registry.py::test_unknown_model_id_raises_not_found_on_get_and_load PASSED
+tests/test_registry.py::test_failed_pytorch_load_on_missing_file_sets_failed_status PASSED
+
+15 passed in 20.26s
 ```
 
-Useful when serializing statuses into API responses or JSON. Your current `Enum` is perfectly valid, though. We can keep it for now.
+---
 
-**3. Think about validation**
+## 6. Architectural Notes for Upcoming Stages
 
-Eventually, we should validate that:
+- **Concurrency & in-flight requests**: Stage 2 intentionally implements synchronous lifecycle operations without locks. Once Stage 3+ introduces concurrent inference workers, `ModelRegistry` will need thread-safe locking and in-flight request tracking so a model cannot be unloaded while a worker is actively running inference on it.
+- **PyTorch deprecation notice**: `torch 2.15.0` emits a `FutureWarning` noting `torch.jit.load` is deprecated in favor of `torch.export`; TorchScript remains our Stage 2 format, and the adapter boundary makes adding a `torch.export` or custom loader straightforward later.
 
-- `model_id` isn't empty.
-- `path` is a valid path.
-- `framework` is supported.
+---
 
-We'll implement this at the registry boundary rather than complicating the data classes prematurely.
+## 7. Stage 2 Completion Checklist
 
-## **Next: Step 2.2 — Model Adapter Interface**
-
-Now comes an important architectural concept: **abstraction**.
-
-Suppose Runtiz supports PyTorch and scikit-learn.
-
-Loading a PyTorch model:
-
-```
-model = torch.jit.load(path)
-```
-
-Loading a scikit-learn model:
-
-```
-model = joblib.load(path)
-```
-
-Different libraries, different loading mechanisms.
-
-But the registry shouldn't need to know these differences.
-
-Instead, both adapters should follow the same contract:
-
-**BaseModelAdapter**
-
-Common interface
-
-`load(path) → model`
-
-`unload(model) → None`
-
-**PyTorchAdapter**
-
-TorchScript loading
-
-**SklearnAdapter**
-
-Joblib loading
-
-### **Your task: Design the base adapter**
-
-Before coding, think about these three questions:
-
-1. Should `BaseModelAdapter` be an abstract base class (`ABC`)?
-2. Should `load()` and `unload()` be abstract methods?
-3. Should `load()` return the loaded model object, or should it directly modify `ModelEntry.runtime.model`?
-
-My recommendation is to use `ABC` and return the loaded model object. But I want you to reason through why before implementing it.
-
-One architectural rule worth keeping: adapters should handle framework-specific operations; the registry should own lifecycle state transitions. This separation will matter a lot when we introduce concurrent workloads.
+- [x] Defined `ModelStatus`, `Framework`, frozen `ModelConfig`, mutable `ModelRuntimeState`, and `ModelEntry` with `@property def status` and lifecycle transition methods
+- [x] Created `BaseModelAdapter` ABC contract in `runtiz/registry/adapters/base.py`
+- [x] Implemented `PyTorchAdapter` (TorchScript CPU + `.eval()`) and `SklearnAdapter` (`joblib`) with lazy imports and exception chaining
+- [x] Expanded `runtiz/core/exceptions.py` with `ModelUnloadError` and `ModelAlreadyRegisteredError`
+- [x] Implemented `ModelRegistry` (`register`, `get`, `list_models`, `load`, `unload`) with whitespace normalization, adapter mapping, and `FAILED`-state retry disambiguation
+- [x] Verified all lifecycle scenarios and edge cases with 15 passing `pytest` tests
