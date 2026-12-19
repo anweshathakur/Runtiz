@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any
 
-from runtiz.core.exceptions import ModelLoadError
+from runtiz.core.exceptions import InferenceError, ModelLoadError
 from runtiz.registry.adapters.base import BaseModelAdapter
 
 
@@ -35,3 +35,14 @@ class SklearnAdapter(BaseModelAdapter):
     def unload(self, model: Any) -> None:
         """Release resources associated with a loaded scikit-learn model."""
         pass
+
+    def predict(self, model: Any, inputs: Any) -> Any:
+        """Execute prediction using a loaded scikit-learn estimator."""
+        try:
+            return model.predict(inputs)
+        except InferenceError:
+            raise
+        except Exception as exc:
+            raise InferenceError(
+                f"Failed to run scikit-learn inference: {exc}"
+            ) from exc

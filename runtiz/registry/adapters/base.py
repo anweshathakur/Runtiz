@@ -4,31 +4,19 @@ from typing import Any
 
 
 class BaseModelAdapter(ABC):
+    """Abstract interface for framework-specific model adapters."""
 
     @abstractmethod
     def load(self, path: Path) -> Any:
+        """Load a model from disk and return the loaded model instance."""
         pass
 
     @abstractmethod
     def unload(self, model: Any) -> None:
+        """Release resources associated with a loaded model."""
         pass
 
-
-class PyTorchAdapter(BaseModelAdapter):
-
-    def load(self, path):
-        # PyTorch-specific loading logic
+    @abstractmethod
+    def predict(self, model: Any, inputs: Any) -> Any:
+        """Run inference on a loaded model and return the raw prediction."""
         pass
-
-    def unload(self, model):
-        # PyTorch-specific cleanup
-        pass
-class SklearnAdapter(BaseModelAdapter):
-
-    def load(self, path):
-        # scikit-learn-specific loading logic
-        pass
-
-    def unload(self, model):
-        # scikit-learn-specific cleanup
-        pass 
