@@ -1,6 +1,8 @@
 from pathlib import Path
+from typing import Any
 
 from runtiz.core.exceptions import (
+    InferenceError,
     ModelAlreadyRegisteredError,
     ModelLoadError,
     ModelNotFoundError,
@@ -156,3 +158,15 @@ class ModelRegistry:
 
         entry.mark_unloaded()
         return entry
+
+    def predict(self, model_id: str, inputs: Any) -> Any:
+        """Execute inference using a registered and loaded model."""
+        entry = self.get(model_id)
+
+        if entry.status is not ModelStatus.LOADED or entry.runtime.model is None:
+            raise InferenceError(
+                f"Cannot run inference on model '{model_id}': model is in state '{entry.status.value}'."
+            )
+
+        adapter = self._get_adapter(entry.config.framework, error_cls=InferenceError)
+        return adapter.predict(entry.runtime.model, inputs)

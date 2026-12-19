@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any
 
-from runtiz.core.exceptions import ModelLoadError
+from runtiz.core.exceptions import InferenceError, ModelLoadError
 from runtiz.registry.adapters.base import BaseModelAdapter
 
 
@@ -33,3 +33,22 @@ class PyTorchAdapter(BaseModelAdapter):
     def unload(self, model: Any) -> None:
         """Release resources associated with a loaded PyTorch model."""
         pass
+
+    def predict(self, model: Any, inputs: Any) -> Any:
+        """Execute inference on a loaded PyTorch model with gradient tracking disabled."""
+        try:
+            import torch
+        except ImportError as exc:
+            raise InferenceError(
+                "PyTorch is not installed. Install 'torch' to run PyTorch inference."
+            ) from exc
+
+        try:
+            with torch.inference_mode():
+                return model(inputs)
+        except InferenceError:
+            raise
+        except Exception as exc:
+            raise InferenceError(
+                f"Failed to run PyTorch inference: {exc}"
+            ) from exc

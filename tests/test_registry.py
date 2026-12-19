@@ -46,6 +46,9 @@ class SpyAdapter(BaseModelAdapter):
         if self.fail_unload:
             raise RuntimeError("adapter cleanup exploded")
 
+    def predict(self, model: Any, inputs: Any) -> Any:
+        return inputs
+
 
 def test_unload_loaded_pytorch_model(tmp_path: Path) -> None:
     model_path = tmp_path / "linear.pt"
