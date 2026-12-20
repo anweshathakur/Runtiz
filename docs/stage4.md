@@ -1,37 +1,59 @@
-# Stage 4 — Workload Management (Walkthrough — In Progress)
+# Stage 4 — Workload Management (Detailed Walkthrough)
 
-This document tracks everything completed so far in **Stage 4** of **Runtiz** (up through the continuous `Worker` loop), explaining each file, design decision, and what comes next (multithreading, `WorkerPool`, priority scheduling, and tests).
+This document explains everything completed during **Stage 4** of **Runtiz** (Stages 4.1 through 4.6): every file created or modified, the exact design decisions behind request queuing, multithreaded workers, FIFO/priority scheduling, and `WorkloadManager`, plus a full breakdown of all **27 Stage 4 tests** (**50/50 total passing** across Stages 2–4).
 
-> **Current Status:** Stages **4.1** and **4.2** are complete; **4.3** is in progress (worker execution & stoppable polling loop implemented; `Thread` integration & `WorkerPool` are next).
+> **Status:** Stage 4 complete (`Register → Load → Submit → Queue → WorkerPool → Predict → Unload`).
 
 ---
 
 ## 1. Objective of Stage 4
 
-In Stage 3, Runtiz executed one synchronous prediction at a time (`registry.predict(model_id, inputs)`). Stage 4 introduces **workload management** so Runtiz can accept many incoming inference requests, buffer them in a queue, schedule them (FIFO first, then priority), and execute them concurrently across multiple workers.
+In Stage 3, Runtiz executed one synchronous prediction at a time (`registry.predict(model_id, inputs)`). Stage 4 introduces **workload management** so Runtiz can:
+
+1. Represent each incoming prediction as a stateful `InferenceRequest` object with a unique ID, timestamp, priority, status, result, and error.
+2. Buffer requests in a thread-safe `RequestQueue` supporting both **FIFO** and **Priority** scheduling policies.
+3. Execute queued requests concurrently across a configurable pool of background worker threads (`Worker` and `WorkerPool`) without crashing the pool when individual requests fail.
+4. Coordinate configuration, queueing, submission, and worker lifecycle behind a single internal facade: `WorkloadManager`.
 
 ```mermaid
 flowchart LR
-    Callers["Incoming Requests"] --> Queue["RequestQueue (FIFO / Priority)"]
-    Queue --> W1["Worker 1"]
-    Queue --> W2["Worker 2 (upcoming)"]
+    Caller["Caller / Future Public API"] --> Manager["WorkloadManager"]
+    Manager --> Queue["RequestQueue (FIFO / Priority)"]
+    Manager --> Pool["WorkerPool (1..N Workers)"]
+    Pool --> W1["Worker Thread 1"]
+    Pool --> W2["Worker Thread 2"]
+    Pool --> WN["Worker Thread N"]
+    Queue --> W1
+    Queue --> W2
+    Queue --> WN
     W1 --> Registry["ModelRegistry.predict()"]
     W2 --> Registry
-    W1 --> Outcomes["request.result / request.error"]
-    W2 --> Outcomes
+    WN --> Registry
+    W1 --> Handle["InferenceRequest (status / result / error)"]
+    W2 --> Handle
+    WN --> Handle
 ```
 
 ---
 
-## 2. Current Directory Structure (`runtiz/workload/`)
+## 2. Directory Structure (`runtiz/workload/` & Stage 4 Tests)
 
 ```text
-runtiz/
-└── workload/
-    ├── __init__.py    # Public exports: InferenceRequest, RequestQueue, RequestStatus, Worker
-    ├── request.py     # Stage 4.1 — RequestStatus enum & InferenceRequest dataclass
-    ├── queue.py       # Stage 4.2 — Thread-safe FIFO RequestQueue
-    └── worker.py      # Stage 4.3 — Worker execution & stoppable run() loop
+Runtiz/
+├── runtiz/
+│   └── workload/
+│       ├── __init__.py       # Public workload package facade (__all__)
+│       ├── request.py        # 4.1 — RequestStatus & InferenceRequest
+│       ├── queue.py          # 4.2, 4.4, 4.5 — SchedulingPolicy & RequestQueue (FIFO / Priority)
+│       ├── worker.py         # 4.3 — Threaded Worker (process, start, stop, join, run)
+│       ├── worker_pool.py    # 4.3 — WorkerPool managing N Workers
+│       └── manager.py        # 4.6 — WorkloadManager internal coordinator
+└── tests/
+    ├── test_scheduler.py     # FIFO & Priority scheduling tests (6 tests)
+    ├── test_workers.py       # WorkerPool unit, FIFO & concurrency integration tests (7 tests)
+    └── workload/
+        ├── __init__.py
+        └── test_manager.py   # WorkloadManager config, policy, submit & e2e tests (14 tests)
 ```
 
 ---
@@ -40,10 +62,10 @@ runtiz/
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PENDING: InferenceRequest created
-    PENDING --> RUNNING: worker.process() starts
-    RUNNING --> COMPLETED: registry.predict() succeeds (result stored)
-    RUNNING --> FAILED: exception raised (error stored)
+    [*] --> PENDING: WorkloadManager.submit() creates & enqueues InferenceRequest
+    PENDING --> RUNNING: Worker.process() begins execution
+    RUNNING --> COMPLETED: ModelRegistry.predict() succeeds (result stored)
+    RUNNING --> FAILED: Exception raised (error recorded; worker stays alive)
 ```
 
 ---
@@ -52,103 +74,195 @@ stateDiagram-v2
 
 ### 4.1 `runtiz/workload/request.py` — `RequestStatus` & `InferenceRequest`
 
-Represents a single inference request moving through the queue and worker pipeline.
+Represents an individual inference request traveling through the queue and worker pool.
 
 | Field | Type | Default | Purpose |
 | --- | --- | --- | --- |
 | `model_id` | `str` | *(required)* | Identifies which registered model in `ModelRegistry` to execute |
-| `inputs` | `Any` | *(required)* | Raw input data passed to the model |
-| `priority` | `int` | `0` | Scheduling priority (used once priority scheduling is introduced) |
-| `request_id` | `str` | `uuid.uuid4()` | Unique request identifier generated per instance |
-| `submitted_at` | `float` | `time.time()` | Submission timestamp (Unix epoch seconds) |
+| `inputs` | `Any` | *(required)* | Raw input payload passed directly to the model |
+| `priority` | `int` | `0` | Scheduling priority (higher numeric values run first under `PRIORITY`) |
+| `request_id` | `str` | `uuid.uuid4()` | Globally unique identifier generated per request via `default_factory` |
+| `submitted_at` | `float` | `time.time()` | Submission timestamp (Unix epoch seconds) via `default_factory` |
 | `status` | `RequestStatus` | `PENDING` | Current lifecycle state (`PENDING`, `RUNNING`, `COMPLETED`, `FAILED`) |
-| `result` | `Any` | `None` | Prediction output once completed |
-| `error` | `str \| None` | `None` | Failure message if execution fails |
+| `result` | `Any` | `None` | Raw prediction output once `COMPLETED` |
+| `error` | `str \| None` | `None` | Error string if execution fails (`FAILED`) |
 
-**Lifecycle methods on `InferenceRequest`:**
+**Lifecycle transition methods:**
 - `mark_running()` — transitions to `RUNNING` and clears any previous `error`.
-- `mark_completed(result)` — stores `result`, transitions to `COMPLETED`, clears `error`.
-- `mark_failed(error)` — clears `result`, transitions to `FAILED`, stores `error`.
+- `mark_completed(result)` — stores `result`, sets `status = COMPLETED`, clears `error`.
+- `mark_failed(error)` — sets `result = None`, `status = FAILED`, records `error`.
 
 **Why these design choices?**
-- **`field(default_factory=...)`**: Calling `uuid.uuid4()` and `time.time` via factories ensures every `InferenceRequest` gets its own unique ID and timestamp at creation time instead of sharing a single value evaluated at class definition time.
-- **`model_id` instead of a model object**: Keeps requests decoupled from in-memory model instances so the registry controls model lookup and lifecycle validation at execution time.
-- **Explicit `result` and `error` fields**: Because workers execute requests asynchronously from submission, callers need a structured place on the request object to inspect either the prediction output or the failure reason.
-- **Future improvements noted for later stages**: Adding `completed_at` for latency calculation (Stage 5 metrics) and priority validation once the priority convention is defined.
+- **`field(default_factory=...)`**: Evaluates `str(uuid.uuid4())` and `time.time()` fresh for every instance rather than once at class definition time.
+- **`model_id` instead of a model object**: Keeps requests decoupled from in-memory model references so `ModelRegistry` validates model state (`LOADED` vs unloaded/missing) at execution time.
+- **Explicit `result` and `error` fields**: Because submission is asynchronous relative to execution, the returned `InferenceRequest` acts as the initial handle for callers to inspect completion state, output, or failure details.
 
 ---
 
-### 4.2 `runtiz/workload/queue.py` — `RequestQueue`
+### 4.2 / 4.4 / 4.5 `runtiz/workload/queue.py` — `SchedulingPolicy` & `RequestQueue`
 
-A thin, typed wrapper around Python's standard-library thread-safe `queue.Queue[InferenceRequest]`:
+Unifies **FIFO** and **Priority** scheduling behind one thread-safe queue abstraction:
+
+```python
+class SchedulingPolicy(Enum):
+    FIFO = "fifo"
+    PRIORITY = "priority"
+```
 
 | Method | Behavior |
 | --- | --- |
-| `submit(request)` | Enqueues `request` at the back of the FIFO queue (`_queue.put(request)`). |
-| `get(timeout=None)` | Removes and returns the oldest request (`_queue.get(timeout=timeout)`), raising `queue.Empty` if `timeout` expires. |
-| `empty()` | Returns `True` if the queue currently has no items. |
-| `size()` | Returns the approximate number of queued items (`_queue.qsize()`). |
+| `__init__(policy=SchedulingPolicy.FIFO)` | Validates `policy` is a `SchedulingPolicy`; allocates `queue.Queue` for `FIFO` or `queue.PriorityQueue` for `PRIORITY`. |
+| `submit(request)` | Under `FIFO`: puts `request` directly. Under `PRIORITY`: assigns a thread-safe monotonic `sequence_number` and puts `(-request.priority, sequence_number, request)`. |
+| `get(timeout=None)` | Blocks until an item is available (or raises `queue.Empty` after `timeout`). Under `PRIORITY`, unpacks and returns `request`. |
+| `empty()` | Returns `True` if the underlying queue has no items. |
+| `size()` | Returns the approximate queue length (`qsize()`, approximate under concurrent threads). |
 
-**Why wrap `queue.Queue` instead of using a plain `list` or `deque`?**
-- `queue.Queue` provides built-in internal locking and blocking semantics out of the box, making it safe when multiple worker threads pull requests concurrently.
-- Wrapping it in `RequestQueue` gives Runtiz a clean domain interface (`submit`, `get`, `empty`, `size`) so we can later introduce or swap in priority scheduling without changing worker code.
-- Accepting an optional `timeout` on `get()` lets worker threads wake up periodically to check shutdown signals instead of blocking forever on an empty queue.
-- `size()` explicitly notes that `qsize()` is approximate under concurrent multi-threaded access.
-
----
-
-### 4.3 `runtiz/workload/worker.py` — `Worker` (Core Execution & Loop)
-
-Implements the independent execution unit that pulls requests from `RequestQueue` and executes them through `ModelRegistry`.
-
-**Components implemented so far:**
-1. **Dependency Injection (`__init__`)**:
-   - Accepts `queue: RequestQueue` and `registry: ModelRegistry` and initializes `self._stop_event = Event()`.
-   - Keeps `Worker` completely decoupled from how models are loaded or how the queue orders items.
-2. **Single-Request Execution (`process(request)`)**:
-   - Calls `request.mark_running()`.
-   - Executes `result = self.registry.predict(request.model_id, request.inputs)`.
-   - On success: calls `request.mark_completed(result)`.
-   - On failure (`except Exception as exc:`): calls `request.mark_failed(str(exc))`.
-   - **Why catch `Exception` (not `BaseException`)?** A single bad request (invalid input shape, unloaded model, unknown model ID) is recorded on that request instead of crashing the worker loop, while system-level interrupts (`KeyboardInterrupt`, `SystemExit`) still propagate cleanly.
-3. **Graceful Stop Signal & Polling Loop (`stop()` and `run()`)**:
-   - `stop()` sets `self._stop_event` (a thread-safe `threading.Event`).
-   - `run()` loops `while not self._stop_event.is_set():`:
-     - Calls `self.queue.get(timeout=0.5)`.
-     - On `queue.Empty`, loops back to re-check `_stop_event` (preventing both busy-waiting CPU burn and permanent blocking on shutdown).
-     - Otherwise calls `self.process(request)`.
-   - Because `_stop_event` is checked between requests, an in-flight `process(request)` call finishes naturally before the loop exits.
-
-> **Note:** `run()` is currently a regular synchronous method—connecting it to `threading.Thread` and managing multiple workers in a `WorkerPool` is the immediate next step.
+**Why the `(-priority, sequence_number, request)` tuple?**
+1. **Higher priority first**: Python's `PriorityQueue` is a min-heap (smallest key dequeued first). Negating `request.priority` turns higher numbers (`5`) into smaller keys (`-5`), so `A(1), B(5), C(2), D(5)` dequeues in exact **`B → D → C → A`** order.
+2. **FIFO tie-breaking**: When two requests share the same priority (`B` and `D`, both `-5`), the smaller `sequence_number` wins, preserving original submission order.
+3. **Avoids comparing `InferenceRequest` objects**: Because `sequence_number` (generated by `itertools.count()` guarded by a `threading.Lock`) is strictly unique, Python never falls through to comparing two `InferenceRequest` instances (which do not define `<`).
+4. **Backward compatibility**: Defaulting `policy=SchedulingPolicy.FIFO` lets existing callers use `RequestQueue()` unchanged while opting into priority scheduling whenever needed.
 
 ---
 
-### 4.4 `runtiz/workload/__init__.py`
+### 4.3 `runtiz/workload/worker.py` — `Worker`
 
-Re-exports `InferenceRequest`, `RequestQueue`, `RequestStatus`, and `Worker` via `__all__` as the public `runtiz.workload` facade.
+Independent execution unit that pulls requests from `RequestQueue` and runs them via `ModelRegistry`.
+
+| Method | Responsibility |
+| --- | --- |
+| `__init__(queue, registry)` | Injects `RequestQueue` and `ModelRegistry`; initializes `_stop_event = Event()` and `_thread: Thread \| None = None`. |
+| `process(request)` | Marks `RUNNING`, calls `self.registry.predict(request.model_id, request.inputs)`, and marks `COMPLETED` or `FAILED`. |
+| `start()` | Guards against starting a duplicate thread if already alive, clears `_stop_event`, and launches `Thread(target=self.run)`. |
+| `stop()` | Sets `_stop_event` to signal the worker loop to exit cleanly. |
+| `join(timeout=None)` | Waits for `_thread` to terminate if started. |
+| `run()` | Continuously polls `self.queue.get(timeout=0.5)`, ignores `queue.Empty` to re-check `_stop_event`, and processes each dequeued request. |
+
+**Key design subtleties:**
+- **Dependency injection**: `Worker` never constructs queues or loads models—it only depends on `RequestQueue` and `ModelRegistry`.
+- **Error isolation (`except Exception`)**: Bad inputs or unloaded models record their error on the failing request without crashing the worker thread, while `BaseException` (`KeyboardInterrupt`, `SystemExit`) is never swallowed.
+- **Polling with `timeout=0.5`**: Prevents both 100% CPU busy-waiting and indefinite blocking on `queue.get()` when `stop()` is called on an idle queue. Because `_stop_event` is checked between requests, any in-flight `process(request)` completes before the thread exits.
+- **Idempotent `start()`**: Checking `self._thread is not None and self._thread.is_alive()` prevents accidentally spawning duplicate threads for the same `Worker` instance.
 
 ---
 
-## 5. Verification Performed So Far
+### 4.3 `runtiz/workload/worker_pool.py` — `WorkerPool`
 
-Each component was verified in `.venv` (`Python 3.12.16`):
+Manages a fixed pool of `Worker` instances sharing one `RequestQueue` and one `ModelRegistry`:
 
-- **`InferenceRequest` & `RequestStatus`**: Confirmed unique UUID generation per instance, `float` `submitted_at` timestamps, default `priority=0`, and `PENDING → RUNNING → COMPLETED / FAILED` transitions.
-- **`RequestQueue`**: Confirmed strict FIFO order (`A → B → C`), `size()`/`empty()` updates, and `queue.Empty` on `get(timeout=0.01)`.
-- **`Worker.process()`**: Confirmed successful predictions store `result` with `COMPLETED`, and unknown/failing models record `error` with `FAILED` without crashing the worker.
-- **`Worker.run()` & `Worker.stop()`**: Verified with a test thread that queued requests are drained to `COMPLETED` and `worker.stop()` cleanly terminates `run()`.
+- Validates `num_workers >= 1` (`ValueError` otherwise).
+- Builds `self.workers = [Worker(queue=queue, registry=registry) for _ in range(num_workers)]`.
+- Delegates `start()`, `stop()`, and `join(timeout=None)` across every worker in `self.workers`.
+- Does **not** execute inference directly—execution remains solely `Worker`'s responsibility.
 
 ---
 
-## 6. Stage 4 Checklist
+### 4.6 `runtiz/workload/manager.py` — `WorkloadManager`
 
-### Completed so far
-- [x] **4.1** Implemented `RequestStatus` and `InferenceRequest` with lifecycle helpers in `runtiz/workload/request.py`
-- [x] **4.2** Implemented thread-safe FIFO `RequestQueue` in `runtiz/workload/queue.py`
-- [x] **4.3 (Part 1)** Implemented `Worker` dependency injection, `process()`, `_stop_event`, `stop()`, and continuous `run()` loop in `runtiz/workload/worker.py`
+Single internal coordinator tying configuration, scheduling policy, queue, and worker pool together.
 
-### Upcoming in Stage 4
-- [ ] **4.3 (Part 2)** Connect `Worker` to `threading.Thread` (`start()` / `join()`) and build `WorkerPool` for concurrent multi-worker execution + graceful shutdown
-- [ ] **4.4** Verify FIFO scheduling end-to-end across workers
-- [ ] **4.5** Implement priority scheduling (`PriorityQueue` / priority ordering rules)
-- [ ] **4.6** Connect workload manager to `ModelRegistry` and add comprehensive `pytest` tests
+```python
+manager = WorkloadManager(
+    registry=registry,
+    num_workers="auto",
+    policy=SchedulingPolicy.FIFO,
+)
+manager.start()
+request = manager.submit(model_id="sentiment", inputs=data, priority=0)
+# Workers process in the background; caller inspects request.status / result / error
+manager.stop()
+manager.join()
+```
+
+**Key design decisions:**
+- **Explicit configuration boundary**: Validates both `policy` (`isinstance(policy, SchedulingPolicy)`) and `num_workers` directly inside `WorkloadManager`.
+- **Boolean rejection in `_resolve_num_workers`**: Because `bool` is a subclass of `int` in Python (`isinstance(True, int) == True`), booleans are explicitly rejected first so `True` is never silently treated as `1` worker.
+- **Conservative `"auto"` default**: Resolves via `max(1, min(os.cpu_count() or 1, 4))` (`DEFAULT_MAX_AUTO_WORKERS = 4`), falling back safely to `1` if `os.cpu_count()` returns `None`.
+- **Encapsulated internals**: `_queue` and `_pool` are internal attributes; callers interact only through `start()`, `stop()`, `join()`, and `submit()`.
+- **Non-blocking `submit()`**: Creates an `InferenceRequest`, enqueues it, and returns the request handle immediately without executing inference on the calling thread.
+
+---
+
+### 4.7 `runtiz/workload/__init__.py`
+
+Cleanly re-exports `InferenceRequest`, `RequestQueue`, `RequestStatus`, `SchedulingPolicy`, `Worker`, `WorkerPool`, and `WorkloadManager` via `__all__`.
+
+---
+
+## 5. Stage 4 Test Coverage (27 New Tests)
+
+### `tests/test_scheduler.py` (6 tests)
+| Test | What it verifies |
+| --- | --- |
+| `test_request_queue_retrieves_requests_in_fifo_order` | Default `RequestQueue()` retrieves `A, B, C, D` in strict FIFO order and updates `size()`/`empty()`. |
+| `test_request_queue_fifo_ignores_priority` | Under `SchedulingPolicy.FIFO`, `A(1), B(5), C(2), D(5)` still dequeues `A, B, C, D`. |
+| `test_request_queue_priority_orders_highest_first_with_fifo_tie_breaking` | Under `SchedulingPolicy.PRIORITY`, `A(1), B(5), C(2), D(5)` dequeues **`B → D → C → A`**. |
+| `test_request_queue_priority_handles_negative_and_zero_priorities` | Correctly orders positive, zero (with FIFO tie-break), and negative priorities. |
+| `test_request_queue_rejects_invalid_policy` | Rejects non-`SchedulingPolicy` values with `ValueError`. |
+| `test_worker_pool_executes_priority_queue_in_priority_order` | Single-worker `WorkerPool` + priority queue executes `B → D → C → A` end-to-end. |
+
+### `tests/test_workers.py` (7 tests)
+| Test | What it verifies |
+| --- | --- |
+| `test_worker_pool_creates_expected_number_of_workers` | `WorkerPool(3, ...)` creates 3 distinct `Worker` objects sharing the same queue and registry. |
+| `test_worker_pool_rejects_non_positive_worker_count` | `num_workers=0` raises `ValueError`. |
+| `test_worker_pool_start_launches_all_workers` | `start()` spawns a live background thread per worker. |
+| `test_worker_pool_stop_signals_all_workers` | `stop()` sets `_stop_event` on every worker. |
+| `test_worker_pool_join_waits_for_all_workers_to_finish` | `join()` blocks until all worker threads terminate cleanly. |
+| `test_worker_pool_fifo_ordering_with_single_worker` | Single-worker pool processes queued requests in exact FIFO order. |
+| `test_worker_pool_integration_concurrent_execution_and_error_isolation` | Uses a 3-party `threading.Barrier` to deterministically prove 3 workers run in parallel while isolating a failing request (`FAILED`) without stopping healthy requests (`COMPLETED`). |
+
+### `tests/workload/test_manager.py` (14 tests)
+| Test | What it verifies |
+| --- | --- |
+| `test_auto_worker_count_resolution_caps_at_four` | Monkeypatches `os.cpu_count()`: `16 → 4`, `2 → 2`, `None → 1`. |
+| `test_explicit_worker_count` | Explicit `num_workers=3` creates a 3-worker pool. |
+| `test_invalid_num_workers_rejected` (7 parametrized cases) | Rejects `0`, `-2`, `True`, `False`, `"fast"`, `2.5`, and `None` with `ValueError`. |
+| `test_invalid_scheduling_policy_rejected` | Rejects raw string `"fifo"` with `ValueError`. |
+| `test_scheduling_policy_configuration_and_priority_execution` | Configures `SchedulingPolicy.PRIORITY` and executes `B → D → C → A` through `WorkloadManager`. |
+| `test_submit_enqueues_without_executing_synchronously` | Confirms `submit()` returns a `PENDING` `InferenceRequest` immediately and increments queue size without invoking the adapter. |
+| `test_end_to_end_inference_through_workload_manager` | Runs 6 concurrent requests end-to-end through `start() → submit() → stop() → join()`. |
+| `test_failed_inference_reflected_in_request_status` | Verifies both adapter `InferenceError` and unknown `model_id` mark requests `FAILED` with populated `error`, while concurrent valid requests still complete. |
+
+---
+
+## 6. Verification
+
+Ran the full test suite in `.venv` (`Python 3.12.16`):
+
+```powershell
+.venv\Scripts\python.exe -m pytest -v
+```
+
+Observed output:
+
+```text
+50 passed, 6 warnings in 36.09s
+- tests/registry/test_inference.py  (8 passed)
+- tests/test_registry.py            (15 passed)
+- tests/test_scheduler.py           (6 passed)
+- tests/test_workers.py             (7 passed)
+- tests/workload/test_manager.py    (14 passed)
+```
+
+---
+
+## 7. Architectural Notes for Upcoming Stages
+
+- **Request validation**: Validate `priority` as a non-boolean `int` and validate `model_id` inside `submit()` / `InferenceRequest` before exposing the public API.
+- **Graceful shutdown draining**: Currently, `stop()` signals workers to exit after their active request, which can leave still-queued `PENDING` items unprocessed. Adding an explicit drain option (or documenting immediate-stop vs drain-stop behavior) will be important before production readiness.
+- **Result retrieval (`Future`)**: Replace status polling (`request.status`) with `concurrent.futures.Future`-style handles so callers can block or await results cleanly.
+- **Metrics & observability (Stage 5)**: Add `completed_at` / `started_at` timestamps on `InferenceRequest` to measure queue wait time, inference latency, and throughput.
+- **Concurrent model lifecycle safety**: Add locking / in-flight request tracking in `ModelRegistry` so `unload()` cannot release a model while a worker thread is actively predicting on it.
+
+---
+
+## 8. Stage 4 Completion Checklist
+
+- [x] **4.1** Implemented `RequestStatus` and `InferenceRequest` (`runtiz/workload/request.py`)
+- [x] **4.2** Implemented thread-safe FIFO `RequestQueue` (`runtiz/workload/queue.py`)
+- [x] **4.3** Implemented threaded `Worker` (`runtiz/workload/worker.py`) and `WorkerPool` (`runtiz/workload/worker_pool.py`) with unit & concurrent integration tests (`tests/test_workers.py`)
+- [x] **4.4** Verified FIFO scheduling explicitly (`tests/test_scheduler.py`)
+- [x] **4.5** Implemented configurable `SchedulingPolicy` (`FIFO` / `PRIORITY`) with tie-breaking (`runtiz/workload/queue.py`, `tests/test_scheduler.py`)
+- [x] **4.6** Implemented `WorkloadManager` (`runtiz/workload/manager.py`) and full test coverage (`tests/workload/test_manager.py`)
+- [x] Verified full regression suite across Stages 2–4 (**50/50 tests passing**)
