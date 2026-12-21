@@ -32,6 +32,9 @@ class MetricsCollector:
         self._total_queue_wait: float = 0.0
         self._total_inference_time: float = 0.0
         self._total_request_time: float = 0.0
+        self._queue_wait_count: int = 0
+        self._inference_time_count: int = 0
+        self._request_time_count: int = 0
         self._recorded_request_ids: set[str] = set()
         self._model_metrics: dict[str, ModelMetricsState] = {}
 
@@ -80,8 +83,11 @@ class MetricsCollector:
                 model_state.failed_requests += 1
 
             self._total_queue_wait += queue_wait
+            self._queue_wait_count += 1
             self._total_inference_time += inference_latency
+            self._inference_time_count += 1
             self._total_request_time += total_latency
+            self._request_time_count += 1
 
             model_state.total_queue_wait += queue_wait
             model_state.queue_wait_count += 1
@@ -93,18 +99,26 @@ class MetricsCollector:
     def snapshot(self) -> MetricsSnapshot:
         """Return a consistent, immutable snapshot of global metrics."""
         with self._lock:
-            if self._total_requests > 0:
-                avg_queue_wait = self._total_queue_wait / self._total_requests
-                avg_inference_latency = (
-                    self._total_inference_time / self._total_requests
-                )
-                avg_total_latency = self._total_request_time / self._total_requests
-                success_rate = self._completed_requests / self._total_requests
-            else:
-                avg_queue_wait = 0.0
-                avg_inference_latency = 0.0
-                avg_total_latency = 0.0
-                success_rate = 0.0
+            avg_queue_wait = (
+                self._total_queue_wait / self._queue_wait_count
+                if self._queue_wait_count > 0
+                else 0.0
+            )
+            avg_inference_latency = (
+                self._total_inference_time / self._inference_time_count
+                if self._inference_time_count > 0
+                else 0.0
+            )
+            avg_total_latency = (
+                self._total_request_time / self._request_time_count
+                if self._request_time_count > 0
+                else 0.0
+            )
+            success_rate = (
+                self._completed_requests / self._total_requests
+                if self._total_requests > 0
+                else 0.0
+            )
 
             return MetricsSnapshot(
                 total_requests=self._total_requests,
@@ -147,6 +161,9 @@ class MetricsCollector:
             self._total_queue_wait = 0.0
             self._total_inference_time = 0.0
             self._total_request_time = 0.0
+            self._queue_wait_count = 0
+            self._inference_time_count = 0
+            self._request_time_count = 0
             self._recorded_request_ids.clear()
             self._model_metrics.clear()
 
@@ -183,23 +200,23 @@ class MetricsCollector:
     @property
     def avg_queue_wait(self) -> float:
         with self._lock:
-            if self._total_requests == 0:
+            if self._queue_wait_count == 0:
                 return 0.0
-            return self._total_queue_wait / self._total_requests
+            return self._total_queue_wait / self._queue_wait_count
 
     @property
     def avg_inference_latency(self) -> float:
         with self._lock:
-            if self._total_requests == 0:
+            if self._inference_time_count == 0:
                 return 0.0
-            return self._total_inference_time / self._total_requests
+            return self._total_inference_time / self._inference_time_count
 
     @property
     def avg_total_latency(self) -> float:
         with self._lock:
-            if self._total_requests == 0:
+            if self._request_time_count == 0:
                 return 0.0
-            return self._total_request_time / self._total_requests
+            return self._total_request_time / self._request_time_count
 
     @property
     def success_rate(self) -> float:
