@@ -217,8 +217,13 @@ def test_workload_manager_end_to_end_global_model_and_worker_metrics() -> None:
     registry.load("sentiment")
     registry.load("embeddings")
 
-    collector = MetricsCollector()
-    manager = WorkloadManager(registry=registry, num_workers=3, metrics=collector)
+    manager = WorkloadManager(registry=registry, num_workers=3)
+
+    # Pool initialization: all workers registered as STOPPED
+    init_workers = manager.get_worker_metrics()
+    assert init_workers.total_workers == 3
+    assert init_workers.active_workers == 0
+    assert init_workers.idle_workers == 0
 
     try:
         manager.start()
@@ -235,18 +240,22 @@ def test_workload_manager_end_to_end_global_model_and_worker_metrics() -> None:
         manager.stop()
         manager.join(timeout=2.0)
 
-    worker_snap = collector.get_worker_metrics()
-    global_snap = collector.snapshot()
-    sentiment_snap = collector.get_model_metrics("sentiment")
-    embeddings_snap = collector.get_model_metrics("embeddings")
+    worker_snap = manager.get_worker_metrics()
+    global_snap = manager.get_metrics()
+    sentiment_snap = manager.get_model_metrics("sentiment")
+    embeddings_snap = manager.get_model_metrics("embeddings")
+    all_models = manager.get_all_model_metrics()
 
     assert worker_snap.total_workers == 3
     assert worker_snap.active_workers == 0
     assert worker_snap.idle_workers == 0
     assert worker_snap.total_processed == 6
     assert worker_snap.total_failed == 2
+    assert worker_snap.total_processed == (
+        global_snap.completed_requests + global_snap.failed_requests
+    )
     assert worker_snap.total_busy_time > 0.0
-    assert worker_snap.total_alive_time >= worker_snap.total_busy_time
+    assert worker_snap.total_busy_time <= worker_snap.total_alive_time
     assert 0.0 < worker_snap.worker_utilization <= 1.0
 
     assert global_snap.total_requests == 6
@@ -256,6 +265,39 @@ def test_workload_manager_end_to_end_global_model_and_worker_metrics() -> None:
     assert sentiment_snap.failed_requests == 1
     assert embeddings_snap.total_requests == 3
     assert embeddings_snap.failed_requests == 1
+    assert set(all_models.keys()) == {"sentiment", "embeddings"}
+
+
+def test_worker_start_rolls_back_metrics_if_thread_start_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import runtiz.workload.worker as worker_module
+
+    class FailingThread:
+        def __init__(self, target) -> None:
+            self.target = target
+
+        def start(self) -> None:
+            raise RuntimeError("cannot spawn OS thread")
+
+        def is_alive(self) -> bool:
+            return False
+
+    monkeypatch.setattr(worker_module, "Thread", FailingThread)
+
+    collector = MetricsCollector()
+    queue = RequestQueue()
+    registry = ModelRegistry()
+    pool = WorkerPool(num_workers=1, queue=queue, registry=registry, metrics=collector)
+
+    with pytest.raises(RuntimeError, match="cannot spawn OS thread"):
+        pool.start()
+
+    snap = collector.get_worker_metrics()
+    assert snap.total_workers == 1
+    assert snap.active_workers == 0
+    assert snap.idle_workers == 0
+    assert pool.workers[0]._thread is None
 
 
 def test_invalid_worker_lifecycle_transitions_raise_value_error() -> None:
@@ -372,3 +414,82 @@ def test_restarting_worker_pool_preserves_ids_and_accumulates_metrics() -> None:
     assert snap.total_failed == 0
     assert snap.active_workers == 0
     assert snap.idle_workers == 0
+
+
+def test_worker_closes_activity_and_survives_when_record_request_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = ControlledAdapter()
+    registry = ModelRegistry(adapters={Framework.PYTORCH: adapter})
+    registry.register("demo", Path("demo.pt"), Framework.PYTORCH)
+    registry.load("demo")
+
+    collector = MetricsCollector()
+    original_record = collector.record_request
+    calls = {"count": 0}
+
+    def flaky_record_request(req: InferenceRequest) -> None:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("transient monitoring backend failure")
+        original_record(req)
+
+    monkeypatch.setattr(collector, "record_request", flaky_record_request)
+
+    manager = WorkloadManager(registry=registry, num_workers=1, metrics=collector)
+    try:
+        manager.start()
+        r1 = manager.submit("demo", "first")
+        r2 = manager.submit("demo", "second")
+        _wait_for_requests([r1, r2])
+    finally:
+        manager.stop()
+        manager.join(timeout=2.0)
+
+    # Both inferences succeeded even though monitoring failed on r1;
+    # worker closed activity after r1, stayed alive, and stopped cleanly.
+    assert r1.status is RequestStatus.COMPLETED and r1.result == "out:first"
+    assert r2.status is RequestStatus.COMPLETED and r2.result == "out:second"
+    worker_snap = manager.get_worker_metrics()
+    assert worker_snap.total_processed == 2
+    assert worker_snap.total_failed == 0
+    assert worker_snap.active_workers == 0
+    assert worker_snap.idle_workers == 0
+    assert manager.get_metrics().total_requests == 1
+
+
+def test_worker_recovers_if_mark_completed_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = ControlledAdapter()
+    registry = ModelRegistry(adapters={Framework.PYTORCH: adapter})
+    registry.register("demo", Path("demo.pt"), Framework.PYTORCH)
+    registry.load("demo")
+
+    collector = MetricsCollector()
+    queue = RequestQueue()
+    pool = WorkerPool(num_workers=1, queue=queue, registry=registry, metrics=collector)
+
+    req = InferenceRequest("demo", "payload")
+    monkeypatch.setattr(
+        req,
+        "mark_completed",
+        lambda _result: (_ for _ in ()).throw(RuntimeError("mark_completed error")),
+    )
+    queue.submit(req)
+
+    try:
+        pool.start()
+        _wait_for_requests([req])
+    finally:
+        pool.stop()
+        pool.join(timeout=2.0)
+
+    assert req.status is RequestStatus.FAILED
+    assert req.error == "mark_completed error"
+    worker_snap = collector.get_worker_metrics()
+    assert worker_snap.total_processed == 1
+    assert worker_snap.total_failed == 1
+    assert worker_snap.active_workers == 0
+    assert worker_snap.idle_workers == 0
+    assert collector.snapshot().failed_requests == 1

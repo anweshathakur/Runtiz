@@ -9,7 +9,9 @@ from runtiz.workload.request import InferenceRequest
 from runtiz.workload.worker_pool import WorkerPool
 
 if TYPE_CHECKING:
-    from runtiz.monitoring.collector import MetricsCollector
+    from runtiz.monitoring.collector import MetricsCollector, MetricsSnapshot
+    from runtiz.monitoring.models import ModelMetricsSnapshot
+    from runtiz.monitoring.workers import WorkerMetricsSnapshot
 
 DEFAULT_MAX_AUTO_WORKERS = 4
 
@@ -35,13 +37,13 @@ class WorkloadManager:
         self.registry = registry
         self.policy = policy
         self.num_workers = self._resolve_num_workers(num_workers)
-        self.metrics = metrics
+        self._metrics = metrics
         self._queue = RequestQueue(policy=policy)
         self._pool = WorkerPool(
             num_workers=self.num_workers,
             queue=self._queue,
             registry=self.registry,
-            metrics=self.metrics,
+            metrics=self._metrics,
         )
 
     @staticmethod
@@ -87,3 +89,19 @@ class WorkloadManager:
         )
         self._queue.submit(request)
         return request
+
+    def get_metrics(self) -> MetricsSnapshot:
+        """Return an immutable snapshot of global runtime metrics."""
+        return self._metrics.snapshot()
+
+    def get_model_metrics(self, model_id: str) -> ModelMetricsSnapshot:
+        """Return an immutable metrics snapshot for a single model."""
+        return self._metrics.get_model_metrics(model_id)
+
+    def get_all_model_metrics(self) -> dict[str, ModelMetricsSnapshot]:
+        """Return immutable metrics snapshots for all observed models."""
+        return self._metrics.get_all_model_metrics()
+
+    def get_worker_metrics(self) -> WorkerMetricsSnapshot:
+        """Return an immutable snapshot of worker pool metrics."""
+        return self._metrics.get_worker_metrics()

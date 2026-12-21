@@ -23,15 +23,20 @@ class WorkerPool:
         if num_workers < 1:
             raise ValueError("num_workers must be at least 1.")
 
+        if metrics is None:
+            from runtiz.monitoring.collector import MetricsCollector
+
+            metrics = MetricsCollector()
+
         self.num_workers = num_workers
         self.queue = queue
         self.registry = registry
-        self._metrics = metrics
+        self.metrics = metrics
         self.workers: list[Worker] = [
             Worker(
+                worker_id=f"worker-{i}",
                 queue=queue,
                 registry=registry,
-                worker_id=f"worker-{i}",
                 metrics=metrics,
             )
             for i in range(num_workers)
