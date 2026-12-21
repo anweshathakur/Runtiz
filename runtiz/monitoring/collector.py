@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 from threading import Lock
+import time
 
 from runtiz.monitoring.models import ModelMetricsSnapshot, ModelMetricsState
+from runtiz.monitoring.workers import WorkerMetricsSnapshot, WorkerState, WorkerStatus
 from runtiz.workload.request import InferenceRequest, RequestStatus
 
 
@@ -22,7 +24,7 @@ class MetricsSnapshot:
 
 
 class MetricsCollector:
-    """Thread-safe aggregator for global and per-model request metrics."""
+    """Thread-safe aggregator for global, per-model, and worker pool metrics."""
 
     def __init__(self) -> None:
         self._lock = Lock()
@@ -37,6 +39,7 @@ class MetricsCollector:
         self._request_time_count: int = 0
         self._recorded_request_ids: set[str] = set()
         self._model_metrics: dict[str, ModelMetricsState] = {}
+        self._worker_metrics: dict[str, WorkerState] = {}
 
     def record_request(self, request: InferenceRequest) -> None:
         """Record metrics from a finished (COMPLETED or FAILED) request.
@@ -96,6 +99,89 @@ class MetricsCollector:
             model_state.total_request_time += total_latency
             model_state.request_time_count += 1
 
+    # --- Worker lifecycle tracking ---
+
+    def _get_worker_state(self, worker_id: str) -> WorkerState:
+        state = self._worker_metrics.get(worker_id)
+        if state is None:
+            raise ValueError(f"Worker '{worker_id}' is not registered.")
+        return state
+
+    def register_worker(self, worker_id: str) -> None:
+        """Register a configured worker in STOPPED state (idempotent)."""
+        if not worker_id or not worker_id.strip():
+            raise ValueError("worker_id must be a non-empty string.")
+        with self._lock:
+            if worker_id not in self._worker_metrics:
+                self._worker_metrics[worker_id] = WorkerState(worker_id=worker_id)
+
+    def record_worker_started(self, worker_id: str) -> None:
+        """Transition a worker from STOPPED to IDLE and start its alive-time clock."""
+        now = time.perf_counter()
+        with self._lock:
+            state = self._worker_metrics.get(worker_id)
+            if state is None:
+                state = WorkerState(worker_id=worker_id)
+                self._worker_metrics[worker_id] = state
+            if state.status is not WorkerStatus.STOPPED:
+                raise ValueError(
+                    f"Cannot start worker '{worker_id}' from state '{state.status.value}'."
+                )
+            state.started_at = now
+            state.status = WorkerStatus.IDLE
+
+    def record_worker_request_started(self, worker_id: str) -> None:
+        """Transition an IDLE worker to ACTIVE and start its busy-time clock."""
+        now = time.perf_counter()
+        with self._lock:
+            state = self._get_worker_state(worker_id)
+            if state.status is not WorkerStatus.IDLE:
+                raise ValueError(
+                    f"Cannot start request on worker '{worker_id}' in state '{state.status.value}'."
+                )
+            state.active_since = now
+            state.status = WorkerStatus.ACTIVE
+
+    def record_worker_request_finished(
+        self,
+        worker_id: str,
+        *,
+        failed: bool = False,
+    ) -> None:
+        """Transition an ACTIVE worker back to IDLE and accumulate busy time."""
+        now = time.perf_counter()
+        with self._lock:
+            state = self._get_worker_state(worker_id)
+            if state.status is not WorkerStatus.ACTIVE or state.active_since is None:
+                raise ValueError(
+                    f"Cannot finish request on worker '{worker_id}' in state '{state.status.value}'."
+                )
+            state.busy_time += max(0.0, now - state.active_since)
+            state.active_since = None
+            state.processed_requests += 1
+            if failed:
+                state.failed_requests += 1
+            state.status = WorkerStatus.IDLE
+
+    def record_worker_stopped(self, worker_id: str) -> None:
+        """Transition an IDLE worker to STOPPED and accumulate alive time.
+
+        Enforces orderly shutdown: stopping an ACTIVE worker raises ValueError
+        so active request outcomes are never silently dropped.
+        """
+        now = time.perf_counter()
+        with self._lock:
+            state = self._get_worker_state(worker_id)
+            if state.status is not WorkerStatus.IDLE or state.started_at is None:
+                raise ValueError(
+                    f"Cannot stop worker '{worker_id}' from state '{state.status.value}'."
+                )
+            state.alive_time += max(0.0, now - state.started_at)
+            state.started_at = None
+            state.status = WorkerStatus.STOPPED
+
+    # --- Snapshots & queries ---
+
     def snapshot(self) -> MetricsSnapshot:
         """Return a consistent, immutable snapshot of global metrics."""
         with self._lock:
@@ -152,8 +238,58 @@ class MetricsCollector:
                 for model_id, state in self._model_metrics.items()
             }
 
+    def get_worker_metrics(self) -> WorkerMetricsSnapshot:
+        """Return an immutable snapshot of pool-level worker activity and utilization."""
+        now = time.perf_counter()
+        with self._lock:
+            total_workers = len(self._worker_metrics)
+            active_workers = sum(
+                1
+                for state in self._worker_metrics.values()
+                if state.status is WorkerStatus.ACTIVE
+            )
+            idle_workers = sum(
+                1
+                for state in self._worker_metrics.values()
+                if state.status is WorkerStatus.IDLE
+            )
+            total_processed = sum(
+                state.processed_requests for state in self._worker_metrics.values()
+            )
+            total_failed = sum(
+                state.failed_requests for state in self._worker_metrics.values()
+            )
+            total_busy_time = sum(
+                state.elapsed_busy_time(now) for state in self._worker_metrics.values()
+            )
+            total_alive_time = sum(
+                state.elapsed_alive_time(now) for state in self._worker_metrics.values()
+            )
+
+            instantaneous_activity = (
+                active_workers / total_workers if total_workers > 0 else 0.0
+            )
+            worker_utilization = (
+                min(1.0, max(0.0, total_busy_time / total_alive_time))
+                if total_alive_time > 0.0
+                else 0.0
+            )
+
+            return WorkerMetricsSnapshot(
+                total_workers=total_workers,
+                active_workers=active_workers,
+                idle_workers=idle_workers,
+                total_processed=total_processed,
+                total_failed=total_failed,
+                total_busy_time=total_busy_time,
+                total_alive_time=total_alive_time,
+                worker_utilization=worker_utilization,
+                instantaneous_activity=instantaneous_activity,
+            )
+
     def reset(self) -> None:
-        """Clear all global metrics, per-model metrics, and deduplication state."""
+        """Reset aggregated metrics while preserving registered workers and their live status."""
+        now = time.perf_counter()
         with self._lock:
             self._total_requests = 0
             self._completed_requests = 0
@@ -166,6 +302,20 @@ class MetricsCollector:
             self._request_time_count = 0
             self._recorded_request_ids.clear()
             self._model_metrics.clear()
+
+            for state in self._worker_metrics.values():
+                state.processed_requests = 0
+                state.failed_requests = 0
+                state.alive_time = 0.0
+                state.busy_time = 0.0
+                if state.status in (WorkerStatus.IDLE, WorkerStatus.ACTIVE):
+                    state.started_at = now
+                else:
+                    state.started_at = None
+                if state.status is WorkerStatus.ACTIVE:
+                    state.active_since = now
+                else:
+                    state.active_since = None
 
     @property
     def total_requests(self) -> int:

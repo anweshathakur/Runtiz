@@ -1,10 +1,15 @@
+from __future__ import annotations
+
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from runtiz.registry.model_registry import ModelRegistry
 from runtiz.workload.queue import RequestQueue, SchedulingPolicy
 from runtiz.workload.request import InferenceRequest
 from runtiz.workload.worker_pool import WorkerPool
+
+if TYPE_CHECKING:
+    from runtiz.monitoring.collector import MetricsCollector
 
 DEFAULT_MAX_AUTO_WORKERS = 4
 
@@ -17,18 +22,26 @@ class WorkloadManager:
         registry: ModelRegistry,
         num_workers: int | str = "auto",
         policy: SchedulingPolicy = SchedulingPolicy.FIFO,
+        metrics: MetricsCollector | None = None,
     ) -> None:
         if not isinstance(policy, SchedulingPolicy):
             raise ValueError(f"Unsupported scheduling policy: {policy!r}")
 
+        if metrics is None:
+            from runtiz.monitoring.collector import MetricsCollector
+
+            metrics = MetricsCollector()
+
         self.registry = registry
         self.policy = policy
         self.num_workers = self._resolve_num_workers(num_workers)
+        self.metrics = metrics
         self._queue = RequestQueue(policy=policy)
         self._pool = WorkerPool(
             num_workers=self.num_workers,
             queue=self._queue,
             registry=self.registry,
+            metrics=self.metrics,
         )
 
     @staticmethod
