@@ -1,12 +1,13 @@
 from dataclasses import dataclass
 from threading import Lock
 
+from runtiz.monitoring.models import ModelMetricsSnapshot, ModelMetricsState
 from runtiz.workload.request import InferenceRequest, RequestStatus
 
 
 @dataclass(frozen=True)
 class MetricsSnapshot:
-    """Immutable point-in-time view of aggregated runtime metrics."""
+    """Immutable point-in-time view of aggregated global runtime metrics."""
 
     total_requests: int
     completed_requests: int
@@ -21,7 +22,7 @@ class MetricsSnapshot:
 
 
 class MetricsCollector:
-    """Thread-safe aggregator for request-level outcomes and latency metrics."""
+    """Thread-safe aggregator for global and per-model request metrics."""
 
     def __init__(self) -> None:
         self._lock = Lock()
@@ -32,13 +33,15 @@ class MetricsCollector:
         self._total_inference_time: float = 0.0
         self._total_request_time: float = 0.0
         self._recorded_request_ids: set[str] = set()
+        self._model_metrics: dict[str, ModelMetricsState] = {}
 
     def record_request(self, request: InferenceRequest) -> None:
         """Record metrics from a finished (COMPLETED or FAILED) request.
 
         Validates terminal status and all three timing measurements before
-        marking the request ID as recorded. Duplicate submissions of the same
-        request_id are ignored to prevent double-counting.
+        marking the request ID as recorded. Global and per-model updates
+        happen atomically under the same lock, and duplicate request IDs are
+        ignored both globally and per model.
         """
         if request.status not in (RequestStatus.COMPLETED, RequestStatus.FAILED):
             raise ValueError(
@@ -63,17 +66,32 @@ class MetricsCollector:
             self._recorded_request_ids.add(request.request_id)
             self._total_requests += 1
 
+            model_state = self._model_metrics.get(request.model_id)
+            if model_state is None:
+                model_state = ModelMetricsState(model_id=request.model_id)
+                self._model_metrics[request.model_id] = model_state
+            model_state.total_requests += 1
+
             if request.status is RequestStatus.COMPLETED:
                 self._completed_requests += 1
+                model_state.completed_requests += 1
             else:
                 self._failed_requests += 1
+                model_state.failed_requests += 1
 
             self._total_queue_wait += queue_wait
             self._total_inference_time += inference_latency
             self._total_request_time += total_latency
 
+            model_state.total_queue_wait += queue_wait
+            model_state.queue_wait_count += 1
+            model_state.total_inference_time += inference_latency
+            model_state.inference_time_count += 1
+            model_state.total_request_time += total_latency
+            model_state.request_time_count += 1
+
     def snapshot(self) -> MetricsSnapshot:
-        """Return a consistent, immutable snapshot of all metrics."""
+        """Return a consistent, immutable snapshot of global metrics."""
         with self._lock:
             if self._total_requests > 0:
                 avg_queue_wait = self._total_queue_wait / self._total_requests
@@ -101,8 +119,27 @@ class MetricsCollector:
                 success_rate=success_rate,
             )
 
+    def get_model_metrics(self, model_id: str) -> ModelMetricsSnapshot:
+        """Return an immutable metrics snapshot for a single model.
+
+        Raises KeyError if no metrics have been recorded for model_id.
+        """
+        with self._lock:
+            state = self._model_metrics.get(model_id)
+            if state is None:
+                raise KeyError(f"No metrics recorded for model '{model_id}'.")
+            return state.to_snapshot()
+
+    def get_all_model_metrics(self) -> dict[str, ModelMetricsSnapshot]:
+        """Return immutable metrics snapshots for all observed models."""
+        with self._lock:
+            return {
+                model_id: state.to_snapshot()
+                for model_id, state in self._model_metrics.items()
+            }
+
     def reset(self) -> None:
-        """Clear all recorded metrics and deduplication state."""
+        """Clear all global metrics, per-model metrics, and deduplication state."""
         with self._lock:
             self._total_requests = 0
             self._completed_requests = 0
@@ -111,6 +148,7 @@ class MetricsCollector:
             self._total_inference_time = 0.0
             self._total_request_time = 0.0
             self._recorded_request_ids.clear()
+            self._model_metrics.clear()
 
     @property
     def total_requests(self) -> int:
