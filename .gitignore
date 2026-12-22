@@ -86,3 +86,6 @@ benchmarks/results/*
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+
+# Local documentation notes
+docs/
